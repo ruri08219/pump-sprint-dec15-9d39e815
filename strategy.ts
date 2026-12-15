@@ -164,7 +164,26 @@ interface WindowStats {
   windowHigh: number;
 }
 
+// Fail fast on a misconfigured parameter set instead of trading on nonsense:
+// every numeric knob must be finite, sizing must nest (initial <= add <= stake
+// <= exposure), and fraction knobs must sit in (0, 1]. The shipped defaults
+// pass all of these; the checks only bite on a hand-edited bad config.
+function assertSaneParams(p: Params): void {
+  for (const [name, value] of Object.entries(p)) {
+    if (!Number.isFinite(value)) throw new Error(`param ${name} is not finite`);
+  }
+  if (!(p.initialSol > 0 && p.initialSol <= p.stakeSol)) throw new Error('initialSol must be in (0, stakeSol]');
+  if (!(p.addSol > 0 && p.addSol <= p.stakeSol)) throw new Error('addSol must be in (0, stakeSol]');
+  if (!(p.stakeSol <= p.exposureSol)) throw new Error('stakeSol must not exceed exposureSol');
+  if (!(p.probeSol > 0.01)) throw new Error('probeSol must clear the 0.01 SOL round-trip bar');
+  if (!(p.minBuyers >= 1 && p.reentryBuyers >= p.minBuyers)) throw new Error('buyer gates are inconsistent');
+  if (!(p.ddResumeFrac < p.ddHaltFrac)) throw new Error('drawdown resume latch must sit below the halt latch');
+  if (!(p.minAgeSlots < p.maxAgeSlots && p.minRealSol < p.maxRealSol)) throw new Error('age/reserve bands are inverted');
+  if (!(p.stopFrac > 0 && p.stopFrac < 1 && p.trailFrac > 0 && p.trailFrac < 1)) throw new Error('stop/trail fractions out of range');
+}
+
 export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
+  assertSaneParams(params);
   const p = params;
   const watches = new Map<string, CoinWatch>();
   const notes = new Map<string, HoldingNote>();
@@ -177,16 +196,25 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
   let equityPeakSol = 0;
   let entriesHalted = false;
 
-  const priceOf = (vq: bigint, vt: bigint): number => (vt > 0n ? Number(vq) / Number(vt) : 0);
+  // Reserve ratios arrive as bigints, but a degenerate curve (zero or absurd
+  // reserves) must never leak NaN/Infinity into the tape: a non-finite price
+  // would poison every window statistic downstream, so collapse it to 0,
+  // which every gate already treats as "no signal".
+  const priceOf = (vq: bigint, vt: bigint): number => {
+    if (vt <= 0n || vq <= 0n) return 0;
+    const price = Number(vq) / Number(vt);
+    return Number.isFinite(price) && price > 0 ? price : 0;
+  };
 
   // What selling `tokens` would net right now, in SOL, fees and tx fee included.
   function markValueSol(state: BotState, mint: string, tokens: bigint): number {
     const curve = state.curves.get(mint);
     if (curve === undefined || tokens <= 0n || curve.virtual_token_reserves <= 0n) return 0;
     const gross = (Number(tokens) * Number(curve.virtual_quote_reserves)) / (Number(curve.virtual_token_reserves) + Number(tokens));
+    if (!Number.isFinite(gross) || gross <= 0) return 0;
     const feeBps = state.hello.fees.protocol_bps_fallback + state.hello.fees.creator_bps_fallback;
     const net = gross * (1 - feeBps / 10000) - toSol(state.txFeeLamports());
-    return net > 0 ? net / SOL : 0;
+    return Number.isFinite(net) && net > 0 ? net / SOL : 0;
   }
 
   function windowStats(watch: CoinWatch, now: number): WindowStats {
@@ -399,7 +427,10 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Bot {
       let equitySol = toSol(state.cash);
       for (const [mint, holding] of state.positions) equitySol += markValueSol(state, mint, holding.token_amount);
       if (equitySol > equityPeakSol) equityPeakSol = equitySol;
-      const drawdown = equityPeakSol > 0 ? 1 - equitySol / equityPeakSol : 0;
+      // A non-finite equity read means the mark pipeline broke; fail safe by
+      // treating it as a full drawdown so the latch halts new entries until
+      // marks are sane again (exits keep running regardless).
+      const drawdown = !Number.isFinite(equitySol) ? 1 : equityPeakSol > 0 ? 1 - equitySol / equityPeakSol : 0;
       if (!entriesHalted && drawdown > p.ddHaltFrac) entriesHalted = true;
       else if (entriesHalted && drawdown < p.ddResumeFrac) entriesHalted = false;
 
